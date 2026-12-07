@@ -50,6 +50,7 @@ const SAFE_PATTERNS = [
 	/^\s*grep\b/,
 	/^\s*find\b/,
 	/^\s*ls\b/,
+	/^\s*cd\b/,
 	/^\s*pwd\b/,
 	/^\s*echo\b/,
 	/^\s*printf\b/,
@@ -94,10 +95,96 @@ const SAFE_PATTERNS = [
 	/^\s*eza\b/,
 ];
 
+/** Remove quoted strings (single, double, backtick) from a command. */
+function stripQuoted(command: string): string {
+	return command
+		.replace(/'[^']*'/g, "''")
+		.replace(/"[^"]*"/g, "\"\"")
+		.replace(/`[^`]*`/g, "``");
+}
+
+/**
+ * Split a command line into segments on shell separators (`;`, `&&`, `||`),
+ * respecting single/double quotes. Newlines also separate commands. Pipes are
+ * NOT split: the leading command of a pipeline must be allowlisted and the
+ * destructive patterns are checked against the whole line.
+ */
+function splitCommandSegments(command: string): string[] {
+	const segments: string[] = [];
+	let current = "";
+	let quote: "'" | '"' | "`" | null = null;
+	let escaped = false;
+
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i];
+
+		if (escaped) {
+			current += ch;
+			escaped = false;
+			continue;
+		}
+		if (ch === "\\" && quote !== "'") {
+			current += ch;
+			escaped = true;
+			continue;
+		}
+		if (quote) {
+			current += ch;
+			if (ch === quote) quote = null;
+			continue;
+		}
+		if (ch === "'" || ch === '"' || ch === "`") {
+			quote = ch;
+			current += ch;
+			continue;
+		}
+
+		// Command separators
+		if (ch === "\n") {
+			segments.push(current);
+			current = "";
+			continue;
+		}
+		if (ch === ";") {
+			segments.push(current);
+			current = "";
+			continue;
+		}
+		if ((ch === "&" || ch === "|") && command[i + 1] === ch) {
+			i++; // consume the second char of && or ||
+			segments.push(current);
+			current = "";
+			continue;
+		}
+
+		current += ch;
+	}
+	segments.push(current);
+	return segments.map((s) => s.trim()).filter((s) => s.length > 0);
+}
+
 export function isSafeCommand(command: string): boolean {
-	const isDestructive = DESTRUCTIVE_PATTERNS.some((p) => p.test(command));
-	const isSafe = SAFE_PATTERNS.some((p) => p.test(command));
-	return !isDestructive && isSafe;
+	// Destructive patterns are checked against the whole line (e.g. redirections
+	// may appear in any segment: `ls > out.txt`, `cat a; b > c`).
+	// `>` / `>>` are only destructive as redirections (outside quotes), not as
+	// comparison operators inside quoted strings like `echo "a > b"`.
+	const unquoted = stripQuoted(command);
+	const isDestructive = DESTRUCTIVE_PATTERNS.some((p) => p.test(unquoted));
+	if (isDestructive) return false;
+
+	// Every segment must start with an allowlisted command, so chained commands
+	// like `cd /tmp && ls` pass but `ls; rm -rf /` does not. Within each segment,
+	// every pipeline stage must also be allowlisted, so `ls; curl x | sh` is
+	// blocked (sh is not allowlisted) while `cat file | grep x` passes.
+	const segments = splitCommandSegments(command);
+	if (segments.length === 0) return false;
+	return segments.every((segment) =>
+		segment
+			.split("|")
+			.map((stage) => stage.trim())
+			.filter((stage) => stage.length > 0)
+			.every((stage) => SAFE_PATTERNS.some((p) => p.test(stage))),
+	);
 }
 
 export interface TodoItem {
