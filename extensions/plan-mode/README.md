@@ -1,60 +1,42 @@
 # Plan Mode Extension
 
-> Read-only exploration mode for safe code analysis and structured plan execution.
-
-## Overview
-
-Plan Mode is a Pi coding agent extension that enables a **read-only exploration mode** for safe code analysis. When enabled, built-in write tools (`edit`, `write`) are disabled, and bash commands are restricted to an allowlist of read-only operations. It's based on the sample plan-mode of Pi
-
-It provides a structured workflow for:
-1. **Planning** — Create a numbered, step-by-step plan for a task.
-2. **Execution** — Execute the plan with full tool access, tracking progress step by step.
-3. **Persistence** — Plans are saved to `plan.md` in the current working directory, enabling resume across sessions.
+Read-only exploration mode for safe code analysis.
 
 ## Features
 
-- **Read-only mode** — Blocks destructive bash commands (`rm`, `mv`, `cp`, `git push`, etc.)
-- **Plan extraction** — Automatically parses numbered plans from `Plan:` sections in agent responses
-- **Progress tracking** — Visual widget showing completed/remaining steps with `[DONE:n]` markers
-- **Plan persistence** — Plans saved to `plan.md`, automatically detected and offered for continuation on session resume
-- **Tool management** — Dynamically enables/disables write tools based on mode
-- **Keyboard shortcut** — `Ctrl+Alt+P` to toggle plan mode
+- **Built-in write tools disabled**: Disables edit/write while preserving other active tools
+- **Bash allowlist**: Only read-only bash commands are allowed
+- **Plan extraction**: Extracts numbered steps from `Plan:` sections
+- **Progress tracking**: Widget shows completion status during execution
+- **[DONE:n] markers**: Explicit step completion tracking
+- **Session persistence**: State survives session resume
+- **plan.md persistence**: Plans are saved to `plan.md` in the working directory and can be resumed across sessions
 
-## Installation
+## Commands
 
-Place this extension in your Pi extensions directory:
-
-```
-~/.pi/agent/extensions/plan-mode/
-```
-
-The extension is loaded automatically by the Pi coding agent. No additional configuration needed.
+- `/plan` - Toggle plan mode
+- `/todos` - Show current plan progress
+- `Ctrl+Alt+P` - Toggle plan mode (shortcut)
 
 ## Usage
 
-### Toggle Plan Mode
+1. Enable plan mode with `/plan` or `--plan` flag
+2. Ask the agent to analyze code and create a plan
+3. The agent should output a numbered plan under a `Plan:` header:
 
-| Method | Action |
-|--------|--------|
-| `Ctrl+Alt+P` | Toggle plan mode on/off |
-| `/plan` | Toggle plan mode via slash command |
-| `/todos` | Show current plan todo list |
+```
+Plan:
+1. First step description
+2. Second step description
+3. Third step description
+```
 
-### Workflow
-
-1. **Enable plan mode** (via shortcut or command)
-2. **Ask the agent** to analyze your codebase and create a plan
-3. The agent will respond with a `Plan:` section containing numbered steps
-4. Choose what to do:
-   - **Execute the plan** — Switch to execution mode with full tool access, tracking progress
-   - **Stay in plan mode** — Continue exploring without executing
-   - **Refine the plan** — Edit the plan before execution
-5. During execution, include `[DONE:n]` tags after completing each step
-6. Progress is tracked in the UI widget and saved to `plan.md`
+4. Choose "Execute the plan" when prompted
+5. The plan is saved to `plan.md` in the current working directory
+6. During execution, the agent marks steps complete with `[DONE:n]` tags
+7. Progress widget shows completion status; `plan.md` is kept in sync
 
 ### plan.md Format
-
-Plans are stored in `plan.md` with the following structure:
 
 ```markdown
 # Plan
@@ -67,29 +49,37 @@ Plans are stored in `plan.md` with the following structure:
 - [ ] 2. Remaining step
 ```
 
-On session resume with plan mode active, the extension detects existing `plan.md` and offers:
-- **Continue this plan** — Resume from the last uncompleted step
-- **Create a new plan** — Start fresh while keeping the old file
-- **Delete old plan** — Remove `plan.md` and start fresh
+When plan mode is active and a `plan.md` already exists in the working directory,
+the extension offers to **continue** that plan, **create a new** one, or **delete**
+the old file and start fresh.
 
-## Bash Allowlist
+## How It Works
 
-### Allowed Commands
+### Plan Mode (Read-Only)
+- Built-in edit/write tools disabled
+- Other active tools remain available
+- Bash commands filtered through allowlist
+- Agent creates a plan without making changes
 
-`cat`, `head`, `tail`, `less`, `more`, `grep`, `find`, `ls`, `pwd`, `echo`, `printf`, `wc`, `sort`, `uniq`, `diff`, `file`, `stat`, `du`, `df`, `tree`, `which`, `whereis`, `type`, `env`, `printenv`, `uname`, `whoami`, `id`, `date`, `cal`, `uptime`, `ps`, `top`, `htop`, `free`, `git status/log/diff/show/branch/remote`, `git ls-*`, `npm list/ls/view/info/search`, `yarn list/info/why`, `curl`, `jq`, `sed -n`, `awk`, `rg`, `fd`, `bat`, `eza`
+### Execution Mode
+- Full tool access restored
+- Agent executes steps in order
+- `[DONE:n]` markers track completion
+- Widget shows progress
 
-### Blocked Commands
+### Command Allowlist
 
-`rm`, `rmdir`, `mv`, `cp`, `mkdir`, `touch`, `chmod`, `chown`, `ln`, `tee`, `truncate`, `shred`, `dd`, shell redirections (`>`, `>>`), package managers (`npm install`, `yarn add`, `pip install`, `apt install`, `brew install`), `git add/commit/push/pull/merge`, `sudo`, `su`, `kill`, `reboot`, `shutdown`, `systemctl`, `service`, `vim`, `nano`, `emacs`, `code`
+Safe commands (allowed):
+- File inspection: `cat`, `head`, `tail`, `less`, `more`
+- Search: `grep`, `find`, `rg`, `fd`
+- Directory: `ls`, `pwd`, `tree`
+- Git read: `git status`, `git log`, `git diff`, `git branch`
+- Package info: `npm list`, `npm outdated`, `yarn info`
+- System info: `uname`, `whoami`, `date`, `uptime`
 
-## Dependencies
-
-This extension depends on:
-- `@earendil-works/pi-agent-core`
-- `@earendil-works/pi-ai`
-- `@earendil-works/pi-coding-agent`
-- `@earendil-works/pi-tui`
-
-## License
-
-Same license as the Pi coding agent project.
+Blocked commands:
+- File modification: `rm`, `mv`, `cp`, `mkdir`, `touch`
+- Git write: `git add`, `git commit`, `git push`
+- Package install: `npm install`, `yarn add`, `pip install`
+- System: `sudo`, `kill`, `reboot`
+- Editors: `vim`, `nano`, `code`

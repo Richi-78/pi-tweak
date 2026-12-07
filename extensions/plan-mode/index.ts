@@ -10,7 +10,6 @@
  * - Extracts numbered plan steps from "Plan:" sections
  * - [DONE:n] markers to complete steps during execution
  * - Progress tracking widget during execution
- * - plan.md persistence — writes/reads plan.md in CWD
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -18,11 +17,12 @@ import type { AssistantMessage, TextContent } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Key } from "@earendil-works/pi-tui";
 import {
-	extractTodoItems,
+	allStepsComplete,
 	extractPlanSection,
-	parsePlanMd,
+	extractTodoItems,
 	isSafeCommand,
 	markCompletedSteps,
+	parsePlanMd,
 	type TodoItem,
 } from "./utils.ts";
 
@@ -37,6 +37,7 @@ interface PlanModeState {
 	todos?: TodoItem[];
 	executing?: boolean;
 	toolsBeforePlanMode?: string[];
+	lastPlanSectionText?: string;
 }
 
 // Type guard for assistant messages
@@ -44,11 +45,16 @@ function isAssistantMessage(m: AgentMessage): m is AssistantMessage {
 	return m.role === "assistant" && Array.isArray(m.content);
 }
 
-// Extract text content from an assistant message
+// Extract text content from an assistant message.
+// Includes thinking blocks: with reasoning-max models the [DONE:n] tags and
+// plan drafts usually land in thinking, not the visible text.
 function getTextContent(message: AssistantMessage): string {
 	return message.content
-		.filter((block): block is TextContent => block.type === "text")
-		.map((block) => block.text)
+		.map((block) => {
+			if (block.type === "text") return block.text;
+			if (block.type === "thinking") return (block as { thinking?: string }).thinking ?? "";
+			return "";
+		})
 		.join("\n");
 }
 
@@ -79,12 +85,11 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		// Widget showing todo list
 		if (executionMode && todoItems.length > 0) {
 			const lines = todoItems.map((item) => {
+				const text = item.text.length > 60 ? `${item.text.slice(0, 57)}...` : item.text;
 				if (item.completed) {
-					return (
-						ctx.ui.theme.fg("success", "☑ ") + ctx.ui.theme.fg("muted", ctx.ui.theme.strikethrough(item.text))
-					);
+					return ctx.ui.theme.fg("success", "☑ ") + ctx.ui.theme.fg("muted", ctx.ui.theme.strikethrough(text));
 				}
-				return `${ctx.ui.theme.fg("muted", "☐ ")}${item.text}`;
+				return `${ctx.ui.theme.fg("muted", "☐ ")}${text}`;
 			});
 			ctx.ui.setWidget("plan-todos", lines);
 		} else {
@@ -128,6 +133,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			todos: todoItems,
 			executing: executionMode,
 			toolsBeforePlanMode,
+			lastPlanSectionText,
 		});
 	}
 
@@ -206,8 +212,12 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		};
 	});
 
-	// Inject plan/execution context before agent starts
-	pi.on("before_agent_start", async () => {
+	// Inject plan/execution context before a user prompt. Runs started by custom messages, such as
+	// background task notifications, skip it: the context from the last prompt is still in the
+	// conversation, and adding it again on every notification would only repeat it.
+	pi.on("before_agent_start", async (event) => {
+		if (event.messageType !== "user") return;
+
 		if (planModeEnabled) {
 			return {
 				message: {
@@ -260,10 +270,14 @@ After completing a step, include a [DONE:n] tag in your response.`,
 		if (!executionMode || todoItems.length === 0) return;
 		if (!isAssistantMessage(event.message)) return;
 
-		const text = getTextContent(event.message);
-		if (markCompletedSteps(text, todoItems) > 0) {
-			updateStatus(ctx);
-			// Update plan.md to reflect newly completed steps
+		const newlyDone = markCompletedSteps(getTextContent(event.message), todoItems);
+		// Always refresh: cheap, keeps the widget consistent even when nothing matched.
+		updateStatus(ctx);
+		persistState();
+
+		// Keep plan.md in sync when steps complete (only on NEW completions,
+		// so repeated [DONE:n] tags don't trigger redundant rewrite turns).
+		if (newlyDone > 0 && lastPlanSectionText) {
 			const progressLines = todoItems.map((t) => `- [${t.completed ? "x" : " "}] ${t.step}. ${t.text}`).join("\n");
 			const planMdContent = `# Plan\n\n${lastPlanSectionText}\n\n## Progress\n\n${progressLines}`;
 			pi.sendMessage(
@@ -275,7 +289,6 @@ After completing a step, include a [DONE:n] tag in your response.`,
 				{ triggerTurn: true, deliverAs: "followUp" },
 			);
 		}
-		persistState();
 	});
 
 	// ── plan.md persistence helpers ──────────────────────────────────────
@@ -296,93 +309,11 @@ After completing a step, include a [DONE:n] tag in your response.`,
 	}
 
 	/**
-	 * Handle the agent's response to the plan.md check.
+	 * Send a message to the agent instructing it to write plan.md.
 	 */
-	function handleExistingPlanMd(content: string, ctx: ExtensionContext): void {
-		if (content.includes("NO_PLAN_MD_FOUND")) {
-			// No existing plan.md — nothing to do, proceed normally
-			return;
-		}
-
-		// Parse the plan.md content
-		const todos = parsePlanMd(content);
-		if (todos.length === 0) {
-			// Could not parse — proceed normally
-			return;
-		}
-
-		// Show existing plan in widget + prompt
-		const lines = todos.map((t) =>
-			t.completed
-				? ctx.ui.theme.fg("success", "☑ ") + ctx.ui.theme.fg("muted", ctx.ui.theme.strikethrough(t.text))
-				: `${ctx.ui.theme.fg("muted", "☐ ")}${t.text}`,
-		);
-		ctx.ui.setWidget("plan-todos", [
-			ctx.ui.theme.fg("warning", "📋 Existing plan.md found — choose an action:"),
-			"",
-			...lines,
-		]);
-
-		ctx.ui
-			.select("Existing plan.md found. What would you like to do?", [
-				"Continue this plan",
-				"Create a new plan",
-				"Delete old plan and start fresh",
-			])
-			.then((choice) => {
-				if (!choice) return;
-
-				if (choice.startsWith("Continue")) {
-					// Resume execution from the last uncompleted step
-					planModeEnabled = false;
-					executionMode = true;
-					todoItems = todos;
-					restoreNormalModeTools();
-					updateStatus(ctx);
-					persistState();
-
-					const remaining = todos.filter((t) => !t.completed);
-					const remainingList = remaining.map((t) => `${t.step}. ${t.text}`).join("\n");
-					pi.sendMessage(
-						{
-							customType: "plan-mode-execute",
-							content:
-								`Continue executing the existing plan from plan.md.\n\nRemaining steps:\n${remainingList}\n\nStart with the next uncompleted step. After completing a step, include a [DONE:n] tag.`,
-							display: true,
-						},
-						{ triggerTurn: true, deliverAs: "followUp" },
-					);
-				} else if (choice.startsWith("Create")) {
-					// Keep existing plan.md, start a fresh plan
-					pi.sendMessage(
-						{
-							customType: "plan-mode-new",
-							content: "Create a new plan. You may refer to the existing plan.md for context but start fresh.",
-							display: true,
-						},
-						{ triggerTurn: true, deliverAs: "followUp" },
-					);
-				} else if (choice.startsWith("Delete")) {
-					// Delete plan.md and start fresh
-					pi.sendMessage(
-						{
-							customType: "plan-mode-delete",
-							content:
-								"Delete plan.md from the current working directory and start fresh — create a new plan.",
-							display: true,
-						},
-						{ triggerTurn: true, deliverAs: "followUp" },
-					);
-				}
-			});
-	}
-
-	/**
-	 * Send a message to the agent instructing it to write/update plan.md.
-	 */
-	function sendPlanMdWriteInstruction(planSectionText: string, ctx: ExtensionContext): void {
+	function sendPlanMdWriteInstruction(): void {
 		const progressLines = todoItems.map((t) => `- [${t.completed ? "x" : " "}] ${t.step}. ${t.text}`).join("\n");
-		const planMdContent = `# Plan\n\n${planSectionText}\n\n## Progress\n\n${progressLines}`;
+		const planMdContent = `# Plan\n\n${lastPlanSectionText}\n\n## Progress\n\n${progressLines}`;
 
 		pi.sendMessage(
 			{
@@ -395,43 +326,120 @@ After completing a step, include a [DONE:n] tag in your response.`,
 	}
 
 	/**
-	 * Check if the last user message in the turn is a plan.md check.
+	 * Handle the agent's response to the plan.md check: offer to continue,
+	 * replace, or delete the existing plan.
 	 */
-	function isPlanMdCheckMessage(m: AgentMessage): boolean {
-		if (m.role !== "user") return false;
-		const msg = m as AgentMessage & { customType?: string };
-		return msg.customType === "check-plan-md";
+	async function handleExistingPlanMd(content: string, ctx: ExtensionContext): Promise<void> {
+		if (content.includes("NO_PLAN_MD_FOUND")) return;
+
+		const todos = parsePlanMd(content);
+		if (todos.length === 0) return;
+
+		const choice = await ctx.ui.select("Existing plan.md found. What would you like to do?", [
+			"Continue this plan",
+			"Create a new plan",
+			"Delete old plan and start fresh",
+		]);
+		if (!choice) return;
+
+		if (choice.startsWith("Continue")) {
+			const remaining = todos.filter((t) => !t.completed);
+			if (remaining.length === 0) {
+				// Nothing left to do — clear plan state
+				executionMode = false;
+				todoItems = [];
+				updateStatus(ctx);
+				persistState();
+				pi.sendMessage(
+					{
+						customType: "plan-complete",
+						content: "**Plan Complete!** ✓\n\nAll steps in plan.md are already done.",
+						display: true,
+					},
+					{ deliverAs: "nextTurn" },
+				);
+				return;
+			}
+
+			// Resume execution from the last uncompleted step
+			planModeEnabled = false;
+			executionMode = true;
+			todoItems = todos;
+			// Keep the plan text (everything before "## Progress") so progress
+			// updates can rewrite plan.md without losing the plan section.
+			const progressIdx = content.indexOf("## Progress");
+			lastPlanSectionText = (progressIdx >= 0 ? content.slice(0, progressIdx) : content)
+				.replace(/^# Plan\s*\n/i, "")
+				.trim();
+			restoreNormalModeTools();
+			updateStatus(ctx);
+			persistState();
+
+			const remainingList = remaining.map((t) => `${t.step}. ${t.text}`).join("\n");
+			pi.sendMessage(
+				{
+					customType: "plan-mode-execute",
+					content: `Continue executing the existing plan from plan.md.\n\nRemaining steps:\n${remainingList}\n\nStart with the next uncompleted step. After completing a step, include a [DONE:n] tag.`,
+					display: true,
+				},
+				{ triggerTurn: true, deliverAs: "followUp" },
+			);
+		} else if (choice.startsWith("Create")) {
+			pi.sendMessage(
+				{
+					customType: "plan-mode-new",
+					content: "Create a new plan. You may refer to the existing plan.md for context but start fresh.",
+					display: true,
+				},
+				{ triggerTurn: true, deliverAs: "followUp" },
+			);
+		} else if (choice.startsWith("Delete")) {
+			pi.sendMessage(
+				{
+					customType: "plan-mode-delete",
+					content: "Delete plan.md from the current working directory and start fresh — create a new plan.",
+					display: true,
+				},
+				{ triggerTurn: true, deliverAs: "followUp" },
+			);
+		}
 	}
 
-	/**
-	 * Check if the last user message is a write-plan-md command.
-	 */
-	function isPlanMdWriteMessage(m: AgentMessage): boolean {
-		if (m.role !== "user") return false;
-		const msg = m as AgentMessage & { customType?: string };
-		return msg.customType === "write-plan-md";
-	}
+	// Handle plan completion and plan mode UI
+	pi.on("agent_end", async (event, ctx) => {
+		// Intercept plan.md check / write / action responses before the main logic
+		const lastUserMsg = [...event.messages].reverse().find((m) => m.role === "user");
+		const lastUserCustomType = lastUserMsg
+			? (lastUserMsg as AgentMessage & { customType?: string }).customType
+			: undefined;
+		if (lastUserCustomType === "check-plan-md") {
+			const lastAssistant = [...event.messages].reverse().find(isAssistantMessage);
+			if (lastAssistant) await handleExistingPlanMd(getTextContent(lastAssistant), ctx);
+			return;
+		}
+		if (
+			lastUserCustomType === "write-plan-md" ||
+			lastUserCustomType === "plan-mode-delete" ||
+			lastUserCustomType === "plan-mode-new"
+		) {
+			// Agent has written/deleted/created plan.md — nothing more to do
+			return;
+		}
 
-	/**
-	 * Check if the last user message is a plan action (delete/new).
-	 */
-	function isPlanActionMessage(m: AgentMessage): boolean {
-		if (m.role !== "user") return false;
-		const msg = m as AgentMessage & { customType?: string };
-		return msg.customType === "plan-mode-delete" || msg.customType === "plan-mode-new";
-	}
-
-	// ── Original plan-creation / execution-complete logic ────────────────
-	// Extracted so we can call it from the combined agent_end handler below.
-
-	function runPlanLogic(event: { messages: AgentMessage[] }, ctx: ExtensionContext): void {
 		// Check if execution is complete
 		if (executionMode && todoItems.length > 0) {
+			// Fallback: the model wrapped up without [DONE:n] tags ("All steps complete").
+			const lastAssistant = [...event.messages].reverse().find(isAssistantMessage);
+			if (lastAssistant && allStepsComplete(getTextContent(lastAssistant))) {
+				for (const t of todoItems) t.completed = true;
+			}
 			if (todoItems.every((t) => t.completed)) {
 				const completedList = todoItems.map((t) => `~~${t.text}~~`).join("\n");
 				pi.sendMessage(
 					{ customType: "plan-complete", content: `**Plan Complete!** ✓\n\n${completedList}`, display: true },
-					{ triggerTurn: false },
+					// nextTurn: delivered with the next user prompt instead of triggering an
+					// extra (expensive, reasoning-max) LLM turn to acknowledge the card.
+					{ deliverAs: "nextTurn" },
 				);
 				executionMode = false;
 				todoItems = [];
@@ -449,14 +457,12 @@ After completing a step, include a [DONE:n] tag in your response.`,
 			const extracted = extractTodoItems(getTextContent(lastAssistant));
 			if (extracted.length > 0) {
 				todoItems = extracted;
+				lastPlanSectionText = extractPlanSection(getTextContent(lastAssistant));
 			}
 		}
 
 		if (todoItems.length === 0) return;
 		persistState();
-
-		// Extract the raw plan section for plan.md
-		lastPlanSectionText = extractPlanSection(getTextContent(lastAssistant!));
 
 		// Show plan steps and prompt for next action
 		const todoListText = todoItems.map((t, i) => `${i + 1}. ☐ ${t.text}`).join("\n");
@@ -466,78 +472,50 @@ After completing a step, include a [DONE:n] tag in your response.`,
 			display: true,
 		};
 
-		const choice = ctx.ui.select("Plan mode - what next?", [
+		const choice = await ctx.ui.select("Plan mode - what next?", [
 			"Execute the plan (track progress)",
 			"Stay in plan mode",
 			"Refine the plan",
 		]);
 
-		choice.then((choice) => {
-			if (!choice) return;
+		if (choice?.startsWith("Execute")) {
+			const firstTodoItem = todoItems[0];
+			if (!firstTodoItem) return;
 
-			if (choice.startsWith("Execute")) {
-				const firstTodoItem = todoItems[0];
-				if (!firstTodoItem) return;
+			planModeEnabled = false;
+			executionMode = true;
+			restoreNormalModeTools();
+			updateStatus(ctx);
+			persistState();
 
-				planModeEnabled = false;
-				executionMode = true;
-				restoreNormalModeTools();
-				updateStatus(ctx);
-				persistState();
+			// Write plan.md now that write tools are available
+			if (lastPlanSectionText) {
+				sendPlanMdWriteInstruction();
+			}
 
-				// Write plan.md now that write tools are available
-				if (lastPlanSectionText) {
-					sendPlanMdWriteInstruction(lastPlanSectionText, ctx);
-				}
+			const remainingList = todoItems.map((t) => `${t.step}. ${t.text}`).join("\n");
+			const execMessage = `Execute the plan.
 
-				// Send execution message (includes plan for context)
-				const remainingList = todoItems.map((t) => `${t.step}. ${t.text}`).join("\n");
-				const execMessage = `Execute the plan.\n\nRemaining steps:\n${remainingList}\n\nStart with: ${firstTodoItem.text}\nAfter completing a step, include a [DONE:n] tag in your response.`;
+Remaining steps:
+${remainingList}
+
+Start with: ${firstTodoItem.text}
+After completing a step, include a [DONE:n] tag in your response.`;
+			pi.sendMessage(planTodoListMessage, { deliverAs: "followUp" });
+			pi.sendMessage(
+				{ customType: "plan-mode-execute", content: execMessage, display: true },
+				{ triggerTurn: true, deliverAs: "followUp" },
+			);
+		} else if (choice === "Refine the plan") {
+			const refinement = await ctx.ui.editor("Refine the plan:", "");
+			if (refinement?.trim()) {
 				pi.sendMessage(planTodoListMessage, { deliverAs: "followUp" });
-				pi.sendMessage(
-					{ customType: "plan-mode-execute", content: execMessage, display: true },
-					{ triggerTurn: true, deliverAs: "followUp" },
-				);
-			} else if (choice === "Refine the plan") {
-				ctx.ui.editor("Refine the plan:", "").then((refinement) => {
-					if (refinement?.trim()) {
-						pi.sendMessage(planTodoListMessage, { deliverAs: "followUp" });
-						pi.sendUserMessage(refinement.trim(), { deliverAs: "followUp" });
-					}
-				});
+				pi.sendUserMessage(refinement.trim(), { deliverAs: "followUp" });
 			}
-			// "Stay in plan mode" — do nothing
-		});
-	}
-
-	// ── Combined agent_end handler ───────────────────────────────────────
-	// Intercepts plan.md check/write/action responses before running the
-	// original plan-creation / execution-complete logic.
-
-	pi.on("agent_end", async (event, ctx) => {
-		// 1. Intercept plan.md check response
-		const lastUserMsg = [...event.messages].reverse().find((m) => m.role === "user");
-		if (lastUserMsg && isPlanMdCheckMessage(lastUserMsg)) {
-			const lastAssistant = [...event.messages].reverse().find(isAssistantMessage);
-			if (lastAssistant) {
-				const text = getTextContent(lastAssistant);
-				handleExistingPlanMd(text, ctx);
-			}
-			return;
 		}
-
-		// 2. Intercept plan.md write / delete / new-plan completions
-		if (lastUserMsg && (isPlanMdWriteMessage(lastUserMsg) || isPlanActionMessage(lastUserMsg))) {
-			// Agent has written/deleted/created plan.md — nothing more to do
-			return;
-		}
-
-		// 3. Run the original plan-creation / execution-complete logic
-		runPlanLogic(event, ctx);
 	});
 
-	// ── Restore state on session start/resume ────────────────────────────
-
+	// Restore state on session start/resume
 	pi.on("session_start", async (_event, ctx) => {
 		if (pi.getFlag("plan") === true) {
 			planModeEnabled = true;
@@ -555,6 +533,7 @@ After completing a step, include a [DONE:n] tag in your response.`,
 			todoItems = planModeEntry.data.todos ?? todoItems;
 			executionMode = planModeEntry.data.executing ?? executionMode;
 			toolsBeforePlanMode = planModeEntry.data.toolsBeforePlanMode ?? toolsBeforePlanMode;
+			lastPlanSectionText = planModeEntry.data.lastPlanSectionText ?? lastPlanSectionText;
 		}
 
 		// On resume: re-scan messages to rebuild completion state
@@ -587,8 +566,7 @@ After completing a step, include a [DONE:n] tag in your response.`,
 			enablePlanModeTools();
 		}
 
-		// ── Check for existing plan.md only when plan mode is active ──
-		// Only check when plan mode is enabled (either via flag or restored from persisted state)
+		// Check for an existing plan.md when plan mode is active
 		if (planModeEnabled) {
 			checkForExistingPlanMd(ctx);
 		}
