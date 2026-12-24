@@ -8,13 +8,20 @@
  *   - tavily_search: Search the web for current information
  *   - tavily_extract: Extract full content from one or more URLs
  *   - tavily_crawl: Crawl a website and collect page content
- *   - tavily_map: Discover/mapped URLs from a website (sitemap generation)
+ *   - tavily_map: Discover and map all URLs from a website (sitemap generation)
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+  CONFIG_DIR_NAME,
+  DEFAULT_MAX_BYTES,
+  DEFAULT_MAX_LINES,
+  formatSize,
+  truncateHead,
+} from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { existsSync, readFileSync } from "fs";
-import { join } from "path";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 
 // ── Tavily API helpers ──────────────────────────────────────────────────────
 
@@ -26,45 +33,35 @@ const BASE_URL = (process.env.TAVILY_BASE_URL || "https://api.tavily.com").repla
  *   2. ~/.pi/.env file
  *   3. Project-level .env file (CWD)
  */
+function readKeyFromEnvFile(path: string): string | undefined {
+  try {
+    if (!existsSync(path)) return undefined;
+    const line = readFileSync(path, "utf-8")
+      .split("\n")
+      .map((l) => l.trim())
+      // Support "export TAVILY_API_KEY=..." lines as well.
+      .map((l) => (l.startsWith("export ") ? l.slice("export ".length).trim() : l))
+      .find((l) => l.startsWith("TAVILY_API_KEY="));
+    if (!line) return undefined;
+    return line.slice("TAVILY_API_KEY=".length).trim().replace(/^(['"])(.*)\1$/, "$2");
+  } catch {
+    return undefined;
+  }
+}
+
 function resolveApiKey(): string | undefined {
   // 1. Environment variable
   if (process.env.TAVILY_API_KEY) {
     return process.env.TAVILY_API_KEY;
   }
 
-  // 2. ~/.pi/.env file
-  const homeEnv = join(process.env.HOME || "", ".pi", ".env");
-  if (existsSync(homeEnv)) {
-    try {
-      const key = readFileSync(homeEnv, "utf-8")
-        .split("\n")
-        .map((l) => l.trim())
-        .find((l) => l.startsWith("TAVILY_API_KEY="));
-      if (key) {
-        return key.slice("TAVILY_API_KEY=".length).replace(/^"|"$/g, "");
-      }
-    } catch {
-      // ignore
-    }
-  }
+  // 2. ~/.pi/.env file (HOME on Linux/macOS, USERPROFILE on Windows)
+  const home = process.env.HOME || process.env.USERPROFILE || "";
+  const keyFromHome = readKeyFromEnvFile(join(home, CONFIG_DIR_NAME, ".env"));
+  if (keyFromHome) return keyFromHome;
 
   // 3. Project-level .env file
-  const projectEnv = join(process.cwd(), ".env");
-  if (existsSync(projectEnv)) {
-    try {
-      const key = readFileSync(projectEnv, "utf-8")
-        .split("\n")
-        .map((l) => l.trim())
-        .find((l) => l.startsWith("TAVILY_API_KEY="));
-      if (key) {
-        return key.slice("TAVILY_API_KEY=".length).replace(/^"|"$/g, "");
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  return undefined;
+  return readKeyFromEnvFile(join(process.cwd(), ".env"));
 }
 
 const API_KEY = resolveApiKey();
@@ -82,91 +79,96 @@ function requireApiKey(): void {
   }
 }
 
-function parseFlags(args: string[]): { flags: Record<string, string | boolean>; positionals: string[] } {
-  const flags: Record<string, string | boolean> = {};
-  const positionals: string[] = [];
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i];
-    if (!arg.startsWith("--")) {
-      positionals.push(arg);
-      continue;
-    }
-    const [key, inlineValue] = arg.slice(2).split("=", 2);
-    if (inlineValue !== undefined) {
-      flags[key] = inlineValue;
-      continue;
-    }
-    const next = args[i + 1];
-    if (next !== undefined && !next.startsWith("--")) {
-      flags[key] = next;
-      i += 1;
-    } else {
-      flags[key] = true;
-    }
-  }
-  return { flags, positionals };
-}
+// Retry transient failures (rate limit / server errors) a couple of times.
+const MAX_RETRIES = 3;
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
 
-function asInt(value: string | boolean | undefined, fallback: number): number {
-  if (value === undefined || value === true) return fallback;
-  const parsed = Number.parseInt(String(value), 10);
-  return Number.isFinite(parsed) ? parsed : fallback;
-}
-
-async function tavilyPost(path: string, body: Record<string, unknown>): Promise<unknown> {
+async function tavilyPost(
+  path: string,
+  body: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<unknown> {
   requireApiKey();
-  const response = await fetch(`${BASE_URL}${path}`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${API_KEY}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(body),
+
+  for (let attempt = 1; ; attempt += 1) {
+    const response = await fetch(`${BASE_URL}${path}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+      signal,
+    });
+
+    const text = await response.text();
+    let payload: unknown;
+    try {
+      payload = text ? JSON.parse(text) : null;
+    } catch {
+      payload = { raw: text };
+    }
+
+    if (!response.ok) {
+      if (RETRYABLE_STATUS.has(response.status) && attempt < MAX_RETRIES && !signal?.aborted) {
+        // Exponential backoff: 500ms, 1s
+        await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** (attempt - 1)));
+        continue;
+      }
+      const message =
+        payload && typeof payload === "object"
+          ? JSON.stringify(payload, null, 2)
+          : String(text || response.statusText);
+      throw new Error(`Tavily request failed (${response.status}): ${message}`);
+    }
+
+    return payload;
+  }
+}
+
+/**
+ * Truncate tool output to the standard limits (50KB / 2000 lines) so large
+ * extractions or crawls cannot overwhelm the LLM context.
+ */
+function truncateOutput(text: string): string {
+  const truncation = truncateHead(text, {
+    maxLines: DEFAULT_MAX_LINES,
+    maxBytes: DEFAULT_MAX_BYTES,
   });
-
-  const text = await response.text();
-  let payload: unknown;
-  try {
-    payload = text ? JSON.parse(text) : null;
-  } catch {
-    payload = { raw: text };
-  }
-
-  if (!response.ok) {
-    const message =
-      payload && typeof payload === "object"
-        ? JSON.stringify(payload, null, 2)
-        : String(text || response.statusText);
-    throw new Error(`Tavily request failed (${response.status}): ${message}`);
-  }
-
-  return payload;
+  if (!truncation.truncated) return truncation.content;
+  return (
+    truncation.content +
+    `\n\n[Output truncated: ${truncation.outputLines} of ${truncation.totalLines} lines` +
+    ` (${formatSize(truncation.outputBytes)} of ${formatSize(truncation.totalBytes)}).` +
+    ` Reduce maxBreadth/limit or extract fewer URLs to get less data.]`
+  );
 }
 
-// ── tavily_map implementation ───────────────────────────────────────────────
-
-interface MapParams {
-  baseUrl: string;
-  instructions?: string;
-  maxDepth: number;
-  maxBreadth: number;
-  limit: number;
-  selectPaths?: string[];
-  selectDomains?: string[];
-  excludePaths?: string[];
-  excludeDomains?: string[];
-  allowExternal: boolean;
-  timeout: number;
-  includeUsage: boolean;
+/**
+ * Format extracted/crawled pages (markdown preferred, raw_content fallback).
+ */
+function formatPages(
+  results: Array<Record<string, unknown>>,
+  emptyLabel = "(no content extracted)",
+): string {
+  return results
+    .map((r) => {
+      const url = (r.url as string) || "unknown";
+      const content = (r.markdown as string) || (r.raw_content as string) || emptyLabel;
+      return `---\nURL: ${url}\n${content}\n---`;
+    })
+    .join("\n\n");
 }
+
+// ── Tool implementations ────────────────────────────────────────────────────
 
 async function executeMap(
   _toolCallId: string,
   params: MapParams,
-  _signal: AbortSignal | undefined,
-  _onUpdate: ((update: { content: Array<{ type: string; text: string }> }) => void) | undefined,
+  signal: AbortSignal | undefined,
+  _onUpdate: ToolUpdate | undefined,
   _ctx: ExtensionContext,
-): Promise<{ content: Array<{ type: string; text: string }>; details: Record<string, unknown> }> {
+): Promise<ToolResult> {
   const payload: Record<string, unknown> = {
     url: params.baseUrl,
     max_depth: params.maxDepth,
@@ -182,207 +184,70 @@ async function executeMap(
   if (params.excludeDomains) payload.exclude_domains = params.excludeDomains;
   if (params.includeUsage) payload.include_usage = params.includeUsage;
 
-  const result = (await tavilyPost("/map", payload)) as Record<string, unknown>;
-
+  const result = (await tavilyPost("/map", payload, signal)) as Record<string, unknown>;
   const urls = (result.results as string[]) ?? [];
+
+  const usage = result.usage as Record<string, unknown> | undefined;
+  const usageLine =
+    params.includeUsage && usage
+      ? `\n\nCredits used: ${usage.credits ?? "n/a"}`
+      : "";
 
   return {
     content: [
       {
         type: "text",
-        text: `Mapped ${urls.length} URL(s) from ${params.baseUrl}:\n\n${urls.map((u, i) => `${i + 1}. ${u}`).join("\n")}`,
+        text: truncateOutput(
+          `Mapped ${urls.length} URL(s) from ${params.baseUrl}:\n\n${urls.map((u, i) => `${i + 1}. ${u}`).join("\n")}${usageLine}`,
+        ),
       },
     ],
     details: {
       baseUrl: params.baseUrl,
       urlsMapped: urls.length,
       responseTime: (result.response_time as number) ?? undefined,
-      creditsUsed: (result.usage as Record<string, unknown>)?.credits,
+      creditsUsed: usage?.credits,
     },
   };
 }
 
-// ── Tool implementations ────────────────────────────────────────────────────
 
-async function executeSearch(
-  _toolCallId: string,
-  params: SearchParams,
-  _signal: AbortSignal | undefined,
-  _onUpdate: ((update: { content: Array<{ type: string; text: string }> }) => void) | undefined,
-  _ctx: ExtensionContext,
-): Promise<{ content: Array<{ type: string; text: string }>; details: Record<string, unknown> }> {
-  const result = (await tavilyPost("/search", {
-    query: params.query,
-    max_results: params.maxResults,
-    search_depth: params.searchDepth,
-    include_answer: params.includeAnswer,
-    include_raw_content: params.includeRawContent,
-  })) as Record<string, unknown>;
+type ToolResult = {
+  content: Array<{ type: string; text: string }>;
+  details: Record<string, unknown>;
+};
 
-  // Format the result for readability
-  const results = (result.results as Array<Record<string, unknown>>) ?? [];
-  const formattedResults = results.map((r: Record<string, unknown>, i: number) => {
-    const title = r.title || "Untitled";
-    const url = r.url || "";
-    const snippet = r.content || "";
-    return `### ${i + 1}. ${title}
-URL: ${url}
-${snippet ? `Snippet: ${snippet}` : ""}`;
-  });
+type ToolUpdate = (update: {
+  content: Array<{ type: string; text: string }>;
+  details?: Record<string, unknown>;
+}) => void;
 
-  const answer = (result.answer as string) ? `\n\n**AI Answer:** ${(result.answer as string).slice(0, 2000)}` : "";
-
-  return {
-    content: [
-      {
-        type: "text",
-        text: `${formattedResults.join("\n\n")}${answer}\n\nFound ${results.length} result(s).`,
-      },
-    ],
-    details: {
-      query: params.query,
-      resultsFound: results.length,
-    },
-  };
+interface SearchParams {
+  query: string;
+  maxResults: number;
+  searchDepth: "basic" | "advanced";
+  includeAnswer: boolean;
+  topic: "general" | "news" | "finance";
+  timeRange?: "d" | "w" | "m" | "y";
 }
 
-async function executeExtract(
-  _toolCallId: string,
-  params: ExtractParams,
-  _signal: AbortSignal | undefined,
-  _onUpdate: ((update: { content: Array<{ type: string; text: string }> }) => void) | undefined,
-  _ctx: ExtensionContext,
-): Promise<{ content: Array<{ type: string; text: string }>; details: Record<string, unknown> }> {
-  const result = (await tavilyPost("/extract", {
-    urls: params.urls,
-    extract_depth: params.extractDepth,
-    format: params.format,
-    include_images: params.includeImages,
-    include_favicon: params.includeFavicon,
-  })) as Record<string, unknown>;
-
-  const results = (result.results as Array<Record<string, unknown>>) ?? [];
-  const formattedResults = results.map((r: Record<string, unknown>) => {
-    const url = r.url || "unknown";
-    const rawContent = r.raw_content || "";
-    const markdown = r.markdown || "";
-    const content = markdown || rawContent || "(no content extracted)";
-    return `---\nURL: ${url}\n${content}\n---`;
-  });
-
-  return {
-    content: [
-      {
-        type: "text",
-        text: formattedResults.join("\n\n"),
-      },
-    ],
-    details: {
-      urlsExtracted: results.length,
-    },
-  };
+interface ExtractParams {
+  urls: string[];
+  query?: string;
+  chunksPerSource?: number;
+  extractDepth: "basic" | "advanced";
+  format: "markdown" | "text";
+  includeImages: boolean;
+  includeFavicon: boolean;
 }
 
-async function executeCrawl(
-  _toolCallId: string,
-  params: CrawlParams,
-  _signal: AbortSignal | undefined,
-  onUpdate: ((update: { content: Array<{ type: string; text: string }> }) => void) | undefined,
-  _ctx: ExtensionContext,
-): Promise<{ content: Array<{ type: string; text: string }>; details: Record<string, unknown> }> {
-  // Notify that crawling has started
-  onUpdate?.({
-    content: [{ type: "text", text: `Starting crawl of ${params.baseUrl}...` }],
-  });
-
-  const payload: Record<string, unknown> = {
-    url: params.baseUrl,
-    max_depth: params.maxDepth,
-    max_breadth: params.maxBreadth,
-    limit: params.limit,
-  };
-  if (params.instructions) {
-    payload.instructions = params.instructions;
-  }
-
-  const result = (await tavilyPost("/crawl", payload)) as Record<string, unknown>;
-
-  // Handle async response (crawl may take time)
-  const taskId = result.task_id as string | undefined;
-  if (taskId) {
-    onUpdate?.({
-      content: [{ type: "text", text: `Crawl started (task: ${taskId}). Polling for results...` }],
-    });
-
-    // Poll for results
-    const maxAttempts = 60;
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      await new Promise((resolve) => setTimeout(resolve, 2000));
-
-      const status = (await tavilyPost(`/crawl/status/${taskId}`, {})) as Record<string, unknown>;
-      const statusStr = status.status as string;
-
-      if (statusStr === "complete") {
-        const results = (status.results as Array<Record<string, unknown>>) ?? [];
-        const formattedResults = results.map((r: Record<string, unknown>) => {
-          const url = r.url || "unknown";
-          const rawContent = r.raw_content || "";
-          const markdown = r.markdown || "";
-          const content = markdown || rawContent || "(no content)";
-          return `---\nURL: ${url}\n${content}\n---`;
-        });
-
-        return {
-          content: [
-            {
-              type: "text",
-              text: formattedResults.join("\n\n"),
-            },
-          ],
-          details: {
-            urlsCrawled: results.length,
-            taskId,
-          },
-        };
-      }
-
-      if (statusStr === "failed") {
-        throw new Error(`Crawl failed: ${JSON.stringify(status)}`);
-      }
-
-      // Still running...
-      onUpdate?.({
-        content: [{ type: "text", text: `Crawl in progress... (${attempt + 1}/${maxAttempts})` }],
-      });
-    }
-
-    throw new Error("Crawl timed out after polling for results.");
-  }
-
-  // Sync response (fallback)
-  const results = (result.results as Array<Record<string, unknown>>) ?? [];
-  const formattedResults = results.map((r: Record<string, unknown>) => {
-    const url = r.url || "unknown";
-    const rawContent = r.raw_content || "";
-    const markdown = r.markdown || "";
-    const content = markdown || rawContent || "(no content)";
-    return `---\nURL: ${url}\n${content}\n---`;
-  });
-
-  return {
-    content: [
-      {
-        type: "text",
-        text: formattedResults.join("\n\n"),
-      },
-    ],
-    details: {
-      urlsCrawled: results.length,
-    },
-  };
+interface CrawlParams {
+  baseUrl: string;
+  instructions?: string;
+  maxDepth: number;
+  maxBreadth: number;
+  limit: number;
 }
-
-// ── Parameter types ─────────────────────────────────────────────────────────
 
 interface MapParams {
   baseUrl: string;
@@ -399,28 +264,182 @@ interface MapParams {
   includeUsage: boolean;
 }
 
-interface SearchParams {
-  query: string;
-  maxResults: number;
-  searchDepth: "basic" | "advanced";
-  includeAnswer: boolean;
-  includeRawContent: boolean;
+async function executeSearch(
+  _toolCallId: string,
+  params: SearchParams,
+  signal: AbortSignal | undefined,
+  _onUpdate: ToolUpdate | undefined,
+  _ctx: ExtensionContext,
+): Promise<ToolResult> {
+  const payload: Record<string, unknown> = {
+    query: params.query,
+    max_results: params.maxResults,
+    search_depth: params.searchDepth,
+    include_answer: params.includeAnswer,
+    topic: params.topic,
+  };
+  if (params.timeRange) {
+    payload.time_range = params.timeRange;
+  }
+
+  const result = (await tavilyPost("/search", payload, signal)) as Record<string, unknown>;
+
+  const results = (result.results as Array<Record<string, unknown>>) ?? [];
+  const formattedResults = results.map((r, i) => {
+    const title = (r.title as string) || "Untitled";
+    const url = (r.url as string) || "";
+    const snippet = (r.content as string) || "";
+    const published = r.published_date ? `\nPublished: ${r.published_date}` : "";
+    return `### ${i + 1}. ${title}\nURL: ${url}${published}\n${snippet ? `Snippet: ${snippet}` : ""}`;
+  });
+
+  const answer = result.answer
+    ? `\n\n**AI Answer:** ${String(result.answer).slice(0, 2000)}`
+    : "";
+
+  return {
+    content: [
+      {
+        type: "text",
+        text: truncateOutput(
+          `${formattedResults.join("\n\n")}${answer}\n\nFound ${results.length} result(s).`,
+        ),
+      },
+    ],
+    details: {
+      query: params.query,
+      resultsFound: results.length,
+    },
+  };
 }
 
-interface ExtractParams {
-  urls: string[];
-  extractDepth: "basic" | "advanced";
-  format: "markdown" | "text";
-  includeImages: boolean;
-  includeFavicon: boolean;
+async function executeExtract(
+  _toolCallId: string,
+  params: ExtractParams,
+  signal: AbortSignal | undefined,
+  _onUpdate: ToolUpdate | undefined,
+  _ctx: ExtensionContext,
+): Promise<ToolResult> {
+  const payload: Record<string, unknown> = {
+    urls: params.urls,
+    extract_depth: params.extractDepth,
+    format: params.format,
+    include_images: params.includeImages,
+    include_favicon: params.includeFavicon,
+  };
+  if (params.query) {
+    payload.query = params.query;
+    payload.chunks_per_source = params.chunksPerSource ?? 3;
+  }
+
+  const result = (await tavilyPost("/extract", payload, signal)) as Record<string, unknown>;
+  const results = (result.results as Array<Record<string, unknown>>) ?? [];
+
+  return {
+    content: [
+      {
+        type: "text",
+        text: truncateOutput(formatPages(results)),
+      },
+    ],
+    details: {
+      urlsExtracted: results.length,
+    },
+  };
 }
 
-interface CrawlParams {
-  baseUrl: string;
-  instructions?: string;
-  maxDepth: number;
-  maxBreadth: number;
-  limit: number;
+async function executeCrawl(
+  _toolCallId: string,
+  params: CrawlParams,
+  signal: AbortSignal | undefined,
+  onUpdate: ToolUpdate | undefined,
+  _ctx: ExtensionContext,
+): Promise<ToolResult> {
+  onUpdate?.({
+    content: [{ type: "text", text: `Starting crawl of ${params.baseUrl}...` }],
+    details: { status: "starting" },
+  });
+
+  const payload: Record<string, unknown> = {
+    url: params.baseUrl,
+    max_depth: params.maxDepth,
+    max_breadth: params.maxBreadth,
+    limit: params.limit,
+  };
+  if (params.instructions) {
+    payload.instructions = params.instructions;
+  }
+
+  const result = (await tavilyPost("/crawl", payload, signal)) as Record<string, unknown>;
+
+  // Async response: crawl runs in the background, poll for the result.
+  const taskId = result.task_id as string | undefined;
+  if (taskId) {
+    onUpdate?.({
+      content: [{ type: "text", text: `Crawl started (task: ${taskId}). Polling for results...` }],
+      details: { status: "polling", taskId },
+    });
+
+    const maxAttempts = 60;
+    let delayMs = 1000; // exponential backoff: 1s -> 2s -> 4s, capped at 5s
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (signal?.aborted) {
+        throw new Error("Crawl polling cancelled.");
+      }
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      delayMs = Math.min(delayMs * 2, 5000);
+
+      const status = (await tavilyPost(`/crawl/status/${taskId}`, {}, signal)) as Record<string, unknown>;
+      const statusStr = status.status as string;
+
+      if (statusStr === "complete") {
+        const results = (status.results as Array<Record<string, unknown>>) ?? [];
+        return {
+          content: [
+            {
+              type: "text",
+              text: truncateOutput(formatPages(results, "(no content)")),
+            },
+          ],
+          details: {
+            urlsCrawled: results.length,
+            taskId,
+          },
+        };
+      }
+
+      if (statusStr === "failed") {
+        throw new Error(`Crawl failed: ${JSON.stringify(status)}`);
+      }
+
+      if (statusStr === "cancelled") {
+        throw new Error(`Crawl was cancelled: ${JSON.stringify(status)}`);
+      }
+
+      // Still running...
+      onUpdate?.({
+        content: [{ type: "text", text: `Crawl in progress... (${attempt + 1}/${maxAttempts})` }],
+        details: { status: "polling", taskId, attempt: attempt + 1, maxAttempts },
+      });
+    }
+
+    throw new Error("Crawl timed out after polling for results.");
+  }
+
+  // Sync response (fallback)
+  const results = (result.results as Array<Record<string, unknown>>) ?? [];
+  return {
+    content: [
+      {
+        type: "text",
+        text: truncateOutput(formatPages(results, "(no content)")),
+      },
+    ],
+    details: {
+      urlsCrawled: results.length,
+    },
+  };
 }
 
 // ── Extension ───────────────────────────────────────────────────────────────
@@ -454,14 +473,21 @@ export default function (pi: ExtensionAPI) {
           description: "Search depth: 'basic' for quick results, 'advanced' for deeper analysis (default: 'basic').",
         },
       ),
+      topic: Type.Optional(
+        Type.Union([Type.Literal("general"), Type.Literal("news"), Type.Literal("finance")]),
+        {
+          description: "Search topic: 'general' (default), 'news' for news articles, 'finance' for financial reports and market data.",
+        },
+      ),
+      timeRange: Type.Optional(
+        Type.Union([Type.Literal("d"), Type.Literal("w"), Type.Literal("m"), Type.Literal("y")]),
+        {
+          description: "Limit results to the recent past: 'd' (last day), 'w' (last week), 'm' (last month), 'y' (last year).",
+        },
+      ),
       includeAnswer: Type.Optional(
         Type.Boolean({
           description: "Include a concise AI-generated answer alongside results (default: false).",
-        }),
-      ),
-      includeRawContent: Type.Optional(
-        Type.Boolean({
-          description: "Include full page content in results (default: false, only snippets).",
         }),
       ),
     }),
@@ -473,7 +499,8 @@ export default function (pi: ExtensionAPI) {
           maxResults: params.maxResults ?? 5,
           searchDepth: (params.searchDepth as "basic" | "advanced") ?? "basic",
           includeAnswer: params.includeAnswer ?? false,
-          includeRawContent: params.includeRawContent ?? false,
+          topic: (params.topic as "general" | "news" | "finance") ?? "general",
+          timeRange: params.timeRange as "d" | "w" | "m" | "y" | undefined,
         },
         signal,
         onUpdate,
@@ -493,16 +520,29 @@ export default function (pi: ExtensionAPI) {
       "Use tavily_extract when the user provides URLs and wants the full page content.",
       "Use tavily_extract after tavily_search to read the most relevant search result in full.",
       "Use tavily_extract when you need to analyze article content, documentation, or any web page.",
+      "Pass 'query' with the user's intent to get the most relevant chunks from long pages.",
     ],
     parameters: Type.Object({
       urls: Type.Array(
         Type.String({
-          description: "URL(s) to extract content from. Can be a single URL or multiple URLs as an array.",
+          description: "URL(s) to extract content from. Can be a single URL or multiple URLs as an array (max 20).",
         }),
         {
           description: "One or more URLs to extract.",
           minItems: 1,
         },
+      ),
+      query: Type.Optional(
+        Type.String({
+          description: "User intent for reranking extracted content chunks. When set, only the most relevant chunks per source are returned (cheaper and more focused).",
+        }),
+      ),
+      chunksPerSource: Type.Optional(
+        Type.Number({
+          description: "Maximum number of relevant chunks returned per source when 'query' is set (default: 3, max: 5).",
+          minimum: 1,
+          maximum: 5,
+        }),
       ),
       extractDepth: Type.Optional(
         Type.Union([Type.Literal("basic"), Type.Literal("advanced")]),
@@ -532,6 +572,8 @@ export default function (pi: ExtensionAPI) {
         toolCallId,
         {
           urls: Array.isArray(params.urls) ? params.urls : [params.urls],
+          query: params.query,
+          chunksPerSource: params.chunksPerSource,
           extractDepth: (params.extractDepth as "basic" | "advanced") ?? "basic",
           format: (params.format as "markdown" | "text") ?? "markdown",
           includeImages: params.includeImages ?? false,
@@ -613,7 +655,7 @@ export default function (pi: ExtensionAPI) {
     promptGuidelines: [
       "Use tavily_map when you need to discover all URLs on a website (sitemap generation).",
       "Use tavily_map before crawling or extracting to understand the full site structure.",
-      "Use select_paths/exclude_paths to filter URLs by pattern (regex).",
+      "Use selectPaths/excludePaths to filter URLs by pattern (regex).",
     ],
     parameters: Type.Object({
       baseUrl: Type.String({
@@ -716,13 +758,14 @@ export default function (pi: ExtensionAPI) {
 
   // Session start: notify about Tavily availability
   pi.on("session_start", async (_event, ctx) => {
-    if (API_KEY) {
-      ctx.ui.setStatus("tavily", ctx.ui.theme.fg("success", "Tavily: ready"));
-    } else {
-      ctx.ui.setStatus(
-        "tavily",
-        ctx.ui.theme.fg("warning", "Tavily: API key not set (export TAVILY_API_KEY)"),
-      );
+    const message = API_KEY
+      ? "Tavily: ready"
+      : "Tavily: API key not set (export TAVILY_API_KEY)";
+    try {
+      ctx.ui.setStatus("tavily", API_KEY ? ctx.ui.theme.fg("success", message) : ctx.ui.theme.fg("warning", message));
+    } catch {
+      // Theme not available (e.g., in RPC mode or early startup)
+      ctx.ui.setStatus("tavily", message);
     }
   });
 }
